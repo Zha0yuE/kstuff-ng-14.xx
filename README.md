@@ -30,6 +30,8 @@
 > It is based on Pyro1992's `test/rest-mode-appswap-wait` branch (`rest-mode-test-2`) and fixes Rest Mode resume with a retained synthetic-plaintext FPKG mount (`mounts=1`), including stopping or switching the game and a second suspend/resume cycle.
 > The fork is experimental and firmware-specific. See [REST_MODE_14.42.md](REST_MODE_14.42.md) for the technical change, validation record, artifact SHA-256, and limitations.
 > The original project documentation and release links below are retained for attribution and general build instructions.
+>
+> **Development credit:** The PS5 14.42 `mounts=1` Rest Mode fix published in this fork was developed using **DeepSeek V4.1 Flash 1214** together with **Codex**.
 
 ## What it does
 
