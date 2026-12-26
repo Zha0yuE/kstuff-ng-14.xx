@@ -57,6 +57,7 @@ int sceKernelSetEventFlag(kernel_event_flag_t flag, uint64_t bits);
 int sceKernelClearEventFlag(kernel_event_flag_t flag, uint64_t mask);
 
 void *fpkg_kekcall_target;
+void kstuff_exp(const char *fmt, ...);
 extern uint64_t fpkg_kekcall(uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t);
 
@@ -445,34 +446,71 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
     const struct fpkg_firmware_profile *profile = fpkg_firmware_profile_for(
         kernel_get_fw_version() >> 16);
     uint64_t count = 0;
+    kstuff_exp("resume_workers enter mounts=%u", monitor->resume_mount_count);
     if(!monitor->resume_mount_count)
+    {
+        kstuff_exp("resume_workers none");
         return 0;
-    if(!profile || resolve_fpkg_kekcall_target() ||
-       query_plaintext_fpkg_count(&count) || count != monitor->resume_mount_count)
+    }
+    if(!profile)
+    {
+        kstuff_exp("resume_workers no profile");
+        return -1;
+    }
+    if(resolve_fpkg_kekcall_target())
+    {
+        kstuff_exp("resume_workers resolve kekcall target failed");
+        return -1;
+    }
+    kstuff_exp("resume_workers target=0x%llx querying count",
+               (unsigned long long)(uintptr_t)fpkg_kekcall_target);
+    if(query_plaintext_fpkg_count(&count))
+    {
+        kstuff_exp("resume_workers query count failed");
+        return -1;
+    }
+    kstuff_exp("resume_workers count=%llu expected=%u",
+               (unsigned long long)count, monitor->resume_mount_count);
+    if(count != monitor->resume_mount_count)
         return -1;
     for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
     {
         struct fpkg_resume_mount *mount = &monitor->resume_mounts[i];
         uint64_t context = mount->worker_context, worker = 0;
         uint8_t pending = 1, suspended = 1;
+        kstuff_exp("resume_workers mount=%u context=0x%llx begin", i,
+                   (unsigned long long)context);
         if(!context)
             continue;
-        if(fpkg_kekcall(KSTUFF_FPKG_CONTROL_MAGIC,
-                       KSTUFF_FPKG_CONTROL_RESUME_WORKER,
-                       KSTUFF_FPKG_PROTOCOL_VERSION, 0, context,
-                       KSTUFF_FPKG_CONTROL_READY_TOKEN,
-                       KSTUFF_FPKG_CONTROL_KEKCALL) ||
-           read_early_u64(context + profile->worker_offset, &worker) ||
-           (worker >> 48) != 0xffff ||
+        kstuff_exp("resume_workers mount=%u kekcall RESUME_WORKER enter", i);
+        uint64_t kc = fpkg_kekcall(KSTUFF_FPKG_CONTROL_MAGIC,
+                                   KSTUFF_FPKG_CONTROL_RESUME_WORKER,
+                                   KSTUFF_FPKG_PROTOCOL_VERSION, 0, context,
+                                   KSTUFF_FPKG_CONTROL_READY_TOKEN,
+                                   KSTUFF_FPKG_CONTROL_KEKCALL);
+        kstuff_exp("resume_workers mount=%u kekcall returned=0x%llx", i,
+                   (unsigned long long)kc);
+        if(kc)
+            return -1;
+        if(read_early_u64(context + profile->worker_offset, &worker) ||
            read_early_kernel(context + profile->pending_offset, &pending, 1) ||
-           read_early_kernel(worker + 0xe5, &suspended, 1) ||
-           pending || (suspended & 1))
+           read_early_kernel(worker + 0xe5, &suspended, 1))
+        {
+            kstuff_exp("resume_workers mount=%u post-read failed worker=0x%llx pending=%u suspended=%u",
+                       i, (unsigned long long)worker, pending, suspended);
+            return -1;
+        }
+        kstuff_exp("resume_workers mount=%u post worker=0x%llx pending=%u suspended=%u",
+                   i, (unsigned long long)worker, pending, suspended);
+        if((worker >> 48) != 0xffff || pending || (suspended & 1))
             return -1;
         mount->worker_context = 0;
     }
     klog_printf("kstuff-ng: fpkg-resume: original FPKG I/O workers ready mounts=%u\n",
                monitor->resume_mount_count);
+    kstuff_exp("resume_workers all ready mounts=%u", monitor->resume_mount_count);
     clear_resume_shadow_state(monitor);
+    kstuff_exp("resume_workers cleared");
     return 0;
 }
 
@@ -597,15 +635,21 @@ static int run_install_locked(void)
 {
     int result;
 
+    kstuff_exp("host run_install enter installed=%d reboot=%d",
+               g_patch_installed, g_fpkg_reboot_required);
     fpkg_bootstrap_reset_success();
     fpkg_critical_notifications_reset();
+    kstuff_exp("host run_install resets done");
     /* A53 transport changes the process auth ID and uses the SDK's shared
      * kernel R/W pipe. Keep ShellUI patching out until transport shutdown. */
     kstuff_krw_lock();
+    kstuff_exp("host run_install krw locked");
     a53_transport_shutdown();
+    kstuff_exp("host run_install pre shutdown done");
     struct timespec diag_ts0, diag_ts1;
     clock_gettime(CLOCK_MONOTONIC, &diag_ts0);
     result = install_patch();
+    kstuff_exp("host install_patch returned result=%d", result);
     clock_gettime(CLOCK_MONOTONIC, &diag_ts1);
     {
         const int64_t diag_ns = (int64_t)(diag_ts1.tv_sec - diag_ts0.tv_sec) * 1000000000LL
@@ -614,8 +658,11 @@ static int run_install_locked(void)
         klog_printf("kstuff-ng: DIAG INSTALL result=%d total_ms=%lu\n",
                     result, (unsigned long)diag_ms);
     }
+    kstuff_exp("host install diag klog done");
     a53_transport_shutdown();
+    kstuff_exp("host post install shutdown done");
     kstuff_krw_unlock();
+    kstuff_exp("host post install krw unlocked");
     /* A transport may report an uncertain A53 state while returning a
      * generic failure. Never schedule another install after that. */
     if(result != FPKG_PATCH_SUCCESS && fpkg_has_critical_notification())
@@ -629,6 +676,8 @@ static int run_install_locked(void)
     }
     else if(result != 0)
         install_stage_failed("complete installation", result);
+    kstuff_exp("host run_install returning result=%d installed=%d reboot=%d",
+               result, g_patch_installed, g_fpkg_reboot_required);
     return result;
 }
 
@@ -653,48 +702,75 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
     int ready_publish_failed;
     uint64_t pattern = 0;
 
+    kstuff_exp("restore enter reuse=%d installed=%d reboot=%d",
+               reuse_verified_patch, g_patch_installed, g_fpkg_reboot_required);
     pthread_mutex_lock(&g_fpkg_mutex);
-    if(publish_ready(0))
+    kstuff_exp("restore mutex locked");
+    int ready0_rc = publish_ready(0);
+    kstuff_exp("restore publish_ready0 rc=%d", ready0_rc);
+    if(ready0_rc)
     {
         g_patch_installed = 0;
+        kstuff_exp("restore notify initial publish failure begin");
         notify("FPKG patch installation failed. FPKG is disabled.");
+        kstuff_exp("restore notify initial publish failure end");
         pthread_mutex_unlock(&g_fpkg_mutex);
+        kstuff_exp("restore mutex unlocked early rc=-1");
         return -1;
     }
     if(reuse_verified_patch && !g_fpkg_reboot_required)
     {
         result = 0;
         g_patch_installed = 1;
+        kstuff_exp("restore reuse verified patch");
     }
     else
     {
         if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
             klog_printf("kstuff-ng: fpkg: Installing FPKG patch. Please wait...\n");
+        kstuff_exp("restore notify installing begin");
         notify("Installing FPKG patch. Please wait...");
+        kstuff_exp("restore notify installing end");
+        kstuff_exp("restore calling run_install_locked");
         result = run_install_locked();
+        kstuff_exp("restore run_install_locked returned result=%d installed=%d",
+                   result, g_patch_installed);
     }
-    if(g_patch_installed
-    && (sceKernelPollEventFlag(event_flag, EVENT_FLAG_ALL_BITS,
-                               EVENT_FLAG_WAITMODE_OR, &pattern) < 0
-     || !system_state_allows_fpkg(system_state(pattern))))
+    kstuff_exp("restore post install installed=%d polling state", g_patch_installed);
+    int poll_rc = g_patch_installed
+        ? sceKernelPollEventFlag(event_flag, EVENT_FLAG_ALL_BITS,
+                                 EVENT_FLAG_WAITMODE_OR, &pattern)
+        : -2;
+    kstuff_exp("restore state poll rc=%d pattern=0x%llx installed=%d",
+               poll_rc, (unsigned long long)pattern, g_patch_installed);
+    if(g_patch_installed &&
+       (poll_rc < 0 || !system_state_allows_fpkg(system_state(pattern))))
     {
         /* Keep the gate closed if suspend started during the slow A53
          * transaction.  A later stable WORKING sample may safely recheck. */
         g_patch_installed = 0;
         state_changed = 1;
+        kstuff_exp("restore state changed; patch readiness closed");
     }
     /* Retained mounts own synthetic key pairs. Never reset their lifetime
      * counter while publishing readiness after a sleep cycle. */
+    kstuff_exp("restore publish_ready1 begin arg=%d", g_patch_installed);
     ready_publish_failed = publish_ready(g_patch_installed);
+    kstuff_exp("restore publish_ready1 end rc=%d", ready_publish_failed);
     if(ready_publish_failed)
         g_patch_installed = 0;
     if(!reuse_verified_patch || !g_patch_installed)
     {
         if(!g_patch_installed)
+        {
+            kstuff_exp("restore notify failure begin");
             notify("FPKG patch installation failed. FPKG is disabled.");
+            kstuff_exp("restore notify failure end");
+        }
         else
         {
             unsigned cycle, lane;
+            kstuff_exp("restore notify success begin");
             const int has_attempt = fpkg_bootstrap_get_success(&cycle, &lane);
             if(has_attempt)
             {
@@ -707,16 +783,28 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
                 klog_printf("kstuff-ng: fpkg: FPKG patch installed successfully.\n");
                 notify("FPKG patch installed successfully.");
             }
+            kstuff_exp("restore notify success end");
         }
     }
+    kstuff_exp("restore unlock result=%d state_changed=%d ready_fail=%d installed=%d",
+               result, state_changed, ready_publish_failed, g_patch_installed);
     pthread_mutex_unlock(&g_fpkg_mutex);
+    kstuff_exp("restore mutex unlocked");
     /* A transition to sleep closes readiness; revalidate on the next stable
      * WORKING edge. Unconfirmed writes latch reboot in run_install_locked. */
     if(state_changed)
+    {
+        kstuff_exp("restore returning state_changed");
         return 1;
+    }
     if(ready_publish_failed)
+    {
+        kstuff_exp("restore returning publish failure");
         return -1;
-    return result == 0 ? 0 : -1;
+    }
+    int return_value = result == 0 ? 0 : -1;
+    kstuff_exp("restore returning rc=%d", return_value);
+    return return_value;
 }
 
 static int fpkg_manager_suspend(void)
@@ -934,6 +1022,9 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
 {
     int reuse = monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED &&
                 !monitor->early_resume_failed && !monitor->resume_mount_count;
+    kstuff_exp("manager resume enter mounts=%u reuse=%d early_failed=%d requested=0x%x",
+               monitor->resume_mount_count, reuse, monitor->early_resume_failed,
+               monitor->resume_requested);
     monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
     klog_printf("kstuff-ng: fpkg-resume: %s\n",
                 reuse ? "preparation rejected; reusing verified FPKG patch"
@@ -941,13 +1032,19 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
     if(!reuse && monitor->resume_requested == FPKG_RESUME_REQUEST &&
        (kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
     {
-        if(wait_for_appswap_a53mm_idle(monitor->event_flag))
+        kstuff_exp("manager waiting for appswap/a53mm idle");
+        int wait_rc = wait_for_appswap_a53mm_idle(monitor->event_flag);
+        kstuff_exp("manager appswap/a53mm wait returned=%d", wait_rc);
+        if(wait_rc)
             return 1;
     }
+    kstuff_exp("manager calling restore_fpkg_ready reuse=%d", reuse);
     int result = restore_fpkg_ready(monitor->event_flag, reuse);
+    kstuff_exp("manager restore_fpkg_ready returned=%d", result);
     if(!result)
         monitor->patch_reuse = FPKG_PATCH_REUSE_VERIFIED;
     klog_printf("kstuff-ng: fpkg-resume: manager: validation end rc=%d\n", result);
+    kstuff_exp("manager resume returning=%d", result);
     return result;
 }
 
@@ -988,26 +1085,41 @@ static void complete_resume_gate_request(struct power_monitor_state *monitor,
                                           int ready)
 {
     if(!monitor->resume_requested)
+    {
+        kstuff_exp("complete_gate no request ready=%d", ready);
         return;
+    }
+    kstuff_exp("complete_gate enter ready=%d request=0x%x", ready,
+               monitor->resume_requested);
     if(ready && monitor->resume_requested != FPKG_SUSPEND_PREPARE)
     {
         uint64_t pattern = 0;
-        if(monitor->event_flag < 0 ||
-           sceKernelPollEventFlag(monitor->event_flag, EVENT_FLAG_ALL_BITS,
-                                   EVENT_FLAG_WAITMODE_OR, &pattern) < 0 ||
-           !system_state_allows_fpkg(system_state(pattern)))
+        int gate_poll = monitor->event_flag < 0
+            ? -1
+            : sceKernelPollEventFlag(monitor->event_flag, EVENT_FLAG_ALL_BITS,
+                                     EVENT_FLAG_WAITMODE_OR, &pattern);
+        kstuff_exp("complete_gate poll rc=%d pattern=0x%llx", gate_poll,
+                   (unsigned long long)pattern);
+        if(gate_poll < 0 || !system_state_allows_fpkg(system_state(pattern)))
         {
             ready = 0;
+            kstuff_exp("complete_gate downgraded to not ready; suspending");
             monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
             monitor->gate_closed = fpkg_manager_suspend() == 0;
             monitor->validation_required = 1;
             monitor->await_resume_request = 1;
+            kstuff_exp("complete_gate downgrade handled gate_closed=%d",
+                       monitor->gate_closed);
         }
     }
     uint64_t result = ready ? FPKG_RESUME_READY : FPKG_RESUME_FAILED;
     int first_attempt = !monitor->completion_bits;
     monitor->completion_bits = FPKG_RESUME_ACK | result | FPKG_RESUME_IDLE;
-    if(sceKernelSetEventFlag(g_resume_gate, monitor->completion_bits))
+    kstuff_exp("complete_gate calling SetEventFlag ready=%d bits=0x%llx",
+               ready, (unsigned long long)monitor->completion_bits);
+    int set_rc = sceKernelSetEventFlag(g_resume_gate, monitor->completion_bits);
+    kstuff_exp("complete_gate SetEventFlag returned=%d", set_rc);
+    if(set_rc)
     {
         if(first_attempt)
             klog_printf("kstuff-ng: fpkg-resume: completion publication failed; retaining response\n");
@@ -1015,8 +1127,10 @@ static void complete_resume_gate_request(struct power_monitor_state *monitor,
     }
     klog_printf("kstuff-ng: fpkg-resume: request=0x%x %s\n",
                monitor->resume_requested, ready ? "confirmed" : "denied");
+    kstuff_exp("complete_gate confirmed request printed");
     monitor->resume_requested = 0;
     monitor->completion_bits = 0;
+    kstuff_exp("complete_gate done ready=%d", ready);
 }
 
 static int restore_sleep_security_flag(struct power_monitor_state *monitor)
@@ -1295,16 +1409,24 @@ static void *power_monitor_main(void *arg)
                 power_monitor_fail_closed(monitor, 0);
             else if(system_state_allows_fpkg(system_state(pattern)))
             {
+                kstuff_exp("power_monitor calling fpkg_manager_resume");
                 int result = fpkg_manager_resume(monitor);
                 int worker_restore_failed = 0;
+                kstuff_exp("power_monitor fpkg_manager_resume returned=%d", result);
                 if(result == 0)
                 {
+                    kstuff_exp("power_monitor krw lock before resume workers");
                     kstuff_krw_lock();
+                    kstuff_exp("power_monitor krw locked; calling resume_original_fpkg_workers");
                     worker_restore_failed = resume_original_fpkg_workers(monitor);
+                    kstuff_exp("power_monitor resume_original_fpkg_workers returned=%d",
+                               worker_restore_failed);
                     kstuff_krw_unlock();
+                    kstuff_exp("power_monitor krw unlocked after resume workers");
                 }
                 if(result == 0 && worker_restore_failed)
                 {
+                    kstuff_exp("power_monitor worker restore failed branch");
                     klog_printf("kstuff-ng: fpkg-resume: original FPKG worker restore failed\n");
                     (void)fpkg_manager_suspend();
                     monitor->early_resume_failed = 1;
@@ -1313,18 +1435,22 @@ static void *power_monitor_main(void *arg)
                 }
                 if(result == 0)
                 {
+                    kstuff_exp("power_monitor success branch before complete gate");
                     monitor->validation_required = 0;
                     monitor->gate_closed = 0;
                     complete_resume_gate_request(monitor, 1);
+                    kstuff_exp("power_monitor success branch after complete gate");
                 }
                 else if(result < 0)
                 {
+                    kstuff_exp("power_monitor failure branch before complete gate");
                     /* An unconfirmed A53 mutation or publication must not be
                      * retried. The gate remains closed until a later
                      * sleep/resume cycle. */
                     monitor->validation_required = 0;
                     monitor->gate_closed = 1;
                     complete_resume_gate_request(monitor, 0);
+                    kstuff_exp("power_monitor failure branch after complete gate");
                 }
             }
         }

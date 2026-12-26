@@ -13,6 +13,7 @@
 #include "utils.h"
 
 extern uint64_t sceKernelReadTsc(void);
+void kstuff_exp(const char *fmt, ...);
 extern const uint8_t fpkg_alias_blob_common_start[];
 extern const uint8_t fpkg_alias_blob_common_end[];
 
@@ -71,8 +72,8 @@ _Static_assert(MSGBUF_WORKER_UPLOAD_SIZE <= MSGBUF_NEW_MAX_LANDING_SPAN &&
 #define ALIAS_1423_EXEC_VA       0x79200C00ULL
 #define ALIAS_1423_LANDING       0x19E000ULL
 #define ALIAS_1423_BLOB_OFF      0xC00U
-#define ALIAS_1423_BLOB_SIZE     0x3B8U
-#define ALIAS_1423_CONFIG_OFF    0x380U
+#define ALIAS_1423_BLOB_SIZE     0x400U
+#define ALIAS_1423_CONFIG_OFF    0x3c8U
 #define ALIAS_1423_RESP_OFF      0x4000U
 #define ALIAS_1423_T_TEST        0x88002E30ULL
 #define ALIAS_1423_T_EXEC        0x88002E38ULL
@@ -106,6 +107,7 @@ static uint64_t alias_l2_get_mmu_handler_va(uint32_t firmware) {
 static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
                               const struct fpkg_bootstrap_record *records,
                               uint32_t count) {
+    kstuff_exp("install enter fw=%x count=%u", profile ? profile->firmware : 0, count);
     extern uint64_t sceKernelReadTsc(void);
     enum { REQUEST_SIZE = 0x7A8U, PLAN_SIZE = 0x740U,
            RESTORE_OFF = 0x10U + FPKG_BOOTSTRAP_COUNT * 16U,
@@ -162,6 +164,9 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
     uint8_t snapshot[ALIAS_1423_DISPATCH_LEN];
     memcpy(snapshot, pre + (ALIAS_1423_DISPATCH_VA - (uint64_t)PRE_READ_BASE), sizeof(snapshot));
     free(pre);
+    kstuff_exp("install preread l1=0x%llx buf=0x%llx test=0x%llx exec=0x%llx",
+               (unsigned long long)l1, (unsigned long long)buf_desc,
+               (unsigned long long)test_desc, (unsigned long long)exec_desc);
     if ((l1 & 3ULL) != 3ULL ||
         (l1 & 0x0000FFFFFFFFF000ULL) != 0x88002000ULL) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 L1[1] mismatch: 0x%llx\n",
@@ -224,6 +229,7 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 DMA worker upload failed\n");
         return FPKG_PATCH_FAILURE;
     }
+    kstuff_exp("install blob uploaded+verified");
 
     /* From here on A53 page tables are mutated: any failure needs a reboot. */
     klog_printf("kstuff-ng: fpkg: alias-1423 race writable test L2[0x1C8] -> 0x%llx\n",
@@ -259,6 +265,7 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
         return FPKG_PATCH_REBOOT_REQUIRED;
     }
     klog_printf("kstuff-ng: fpkg: alias-1423 writable alias verified, race R-X L2[0x1C9]\n");
+    kstuff_exp("install test alias verified");
     {
         /* L2[0x1C9] (exec) and L2[0x1CC] (dispatch alias) are two entries in
          * the same 0x28-byte window: race both, then verify both in ONE A53
@@ -300,6 +307,8 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
                         (unsigned long long)exec_desc);
             return FPKG_PATCH_REBOOT_REQUIRED;
         }
+        kstuff_exp("install exec+disp races readback exec=0x%llx disp=0x%llx",
+                   (unsigned long long)exec_desc, (unsigned long long)disp_desc);
         if (!disp_ok) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias PTE readback 0x%llx\n",
                         (unsigned long long)disp_desc);
@@ -343,32 +352,43 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
                         gate[0], gate[1], gate[2], gate[3], gate[4], gate[5]);
             return FPKG_PATCH_REBOOT_REQUIRED;
         }
+        kstuff_exp("install gate verified");
     }
     {
         uint64_t nonce = sceKernelReadTsc() ^
                          ((uint64_t)profile->firmware << 24) ^
                          0x1423A5A55A5A1423ULL;
         struct fpkg_bootstrap_worker_result reply;
+        kstuff_exp("install expected nonce=%llx", (unsigned long long)nonce);
         klog_printf("kstuff-ng: fpkg: alias-1423 invoke worker via %x/%x\n",
                     (unsigned)ALIAS_1423_EXEC_VA, 0x28U);
+        kstuff_exp("install invoking worker");
         if (a53_transport_alias_invoke_worker_1423(
                 records, count, snapshot, sizeof(snapshot), nonce,
                 &reply) != 0) {
+            kstuff_exp("install worker call returned error");
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 worker invocation failed\n");
             return FPKG_PATCH_REBOOT_REQUIRED;
         }
+        kstuff_exp("install worker returned nonce=%llx marker=0x%x status=%u idx=%u ver=%u pub=%u",
+                   (unsigned long long)reply.nonce, reply.marker, reply.status,
+                   reply.index, reply.verified, reply.publications);
+        kstuff_exp("post invoke before result klog");
         klog_printf("kstuff-ng: fpkg: alias-1423 worker nonce=%llx marker=0x%08x "
                     "status=%u index=%u verified=%u publications=%u\n",
                     (unsigned long long)reply.nonce, reply.marker,
                     reply.status, reply.index, reply.verified,
                     reply.publications);
+        kstuff_exp("post invoke after result klog");
         if (reply.nonce != nonce || reply.marker != 0xC0DE0001U ||
             reply.status != 0U || reply.index != FPKG_BOOTSTRAP_COUNT ||
             reply.verified != FPKG_BOOTSTRAP_COUNT ||
             reply.publications != 4U) {
+            kstuff_exp("install reply validation failed");
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 worker result invalid\n");
             return FPKG_PATCH_REBOOT_REQUIRED;
         }
+        kstuff_exp("install reply accepted");
         return FPKG_PATCH_SUCCESS;
     }
 }

@@ -21,6 +21,8 @@
 #include <ps5/kernel.h>
 #include "utils.h"
 
+void kstuff_exp(const char *fmt, ...);
+
 
 #define DECI5S_MAGIC        0x73354450U
 #define DECI5S_SRC_KERNEL   0x80FF0180U
@@ -2680,15 +2682,24 @@ int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
     uint64_t buffer = 0, iommu = 0, raw_size = 0, original_auth;
     uint32_t sequence = 0, command = 0;
     int fd = -1, kq = -1, result = -1;
+    const int worker_req = request_size == 0x7A8U;
+    if (worker_req)
+        kstuff_exp("send enter size=0x%x", request_size);
     if (!g_initialized || !request ||
         request_size < sizeof(struct deci5s_cmd_hdr) ||
         request_size > 0x1000U ||
         (spin_ms && spin_off > 0x200000U - sizeof(uint32_t)))
         return -1;
     a53_transport_shutdown();
+    if (worker_req)
+        kstuff_exp("send shutdown done");
     original_auth = swap_auth(SYSCORE_AUTH_ID);
+    if (worker_req)
+        kstuff_exp("send auth swapped");
     if (open_transport_pair(&fd, &kq) != 0)
         goto out;
+    if (worker_req)
+        kstuff_exp("send transport open fd=%d kq=%d", fd, kq);
     if (kwrite32(g_state_addr, ~0x10U) != 0 ||
         kwrite32(g_flags_addr, 0x210U) != 0 ||
         kread64_checked(g_buffer_slot, &buffer) != 0 ||
@@ -2701,10 +2712,19 @@ int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
         raw_size < 0x200000ULL || raw_size > UINT32_MAX ||
         request_size > raw_size)
         goto out;
+    if (worker_req) {
+        uint32_t init_mark = 0;
+        (void)kernel_copyout((intptr_t)(buffer + 0x3068U), &init_mark, sizeof(init_mark));
+        kstuff_exp("send regs buffer=0x%llx iommu=0x%llx raw=0x%llx seq=%u mark=0x%x",
+                   (unsigned long long)buffer, (unsigned long long)iommu,
+                   (unsigned long long)raw_size, sequence, init_mark);
+    }
     sequence++;
     command = (MP4_COREDUMP_CMD & 0xfffff000U) | (sequence & 0xffU);
     if (kernel_copyin(request, buffer, request_size) != 0)
         goto out;
+    if (worker_req)
+        kstuff_exp("send request copied");
     if (kwrite32(g_zcn_bar2 + 0xf7000, (uint32_t)(iommu >> 32)) != 0 ||
         kwrite32(g_zcn_bar2 + 0xf8000, (uint32_t)iommu) != 0 ||
         kwrite32(g_zcn_bar2 + 0xf9000, (uint32_t)raw_size) != 0 ||
@@ -2712,6 +2732,8 @@ int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
         kwrite32(g_mp4sc + 0x164, command) != 0 ||
         kwrite32(g_zcn_bar2 + 0xf6000, command) != 0)
         goto out;
+    if (worker_req)
+        kstuff_exp("send mailbox kicked seq=%u cmd=0x%x", sequence, command);
     {
         struct kevent event;
         int events = 0;
@@ -2755,6 +2777,28 @@ int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
                         "event_ms=%lu spin_end_ms=%lu events=%d\n",
                         spin_off, (unsigned)spin_ms, end_reason,
                         (unsigned long)event_ms, (unsigned long)spin_end_ms, events);
+        } else if (worker_req) {
+            uint64_t wstart = alias_1423_now_ms();
+            uint32_t last_mark = 0;
+            for (;;) {
+                uint32_t mark = 0;
+                if (kernel_copyout((intptr_t)(buffer + 0x3068U), &mark, sizeof(mark)) == 0 &&
+                    mark != last_mark) {
+                    last_mark = mark;
+                    kstuff_exp("send worker mark=0x%x at %lu ms", mark,
+                               (unsigned long)(alias_1423_now_ms() - wstart));
+                }
+                struct timespec timeout = {0, 20000000};
+                int ev = kevent(kq, NULL, 0, &event, 1, &timeout);
+                if (ev > 0 || (ev < 0 && errno != EINTR)) {
+                    events = ev;
+                    break;
+                }
+                if (alias_1423_now_ms() - wstart >= 15000)
+                    break;
+            }
+            kstuff_exp("send worker kevent done events=%d ms=%lu lastmark=0x%x",
+                       events, (unsigned long)(alias_1423_now_ms() - wstart), last_mark);
         } else {
             const struct timespec timeout = {15, 0};
             events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
@@ -2763,6 +2807,8 @@ int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
             result = 0;
     }
 out:
+    if (worker_req)
+        kstuff_exp("send out result=%d fd=%d kq=%d", result, fd, kq);
     if (fd >= 0) {
         uint32_t finish[2] = {8, 0};
         if (ioctl(fd, IOCTL_FINISH, finish) < 0 && result == 0)
@@ -2774,6 +2820,8 @@ out:
         close(fd);
     swap_auth(original_auth);
     g_elapsed_ticks += sceKernelReadTsc() - started;
+    if (worker_req)
+        kstuff_exp("send return result=%d", result);
     return result;
 }
 
@@ -2912,6 +2960,7 @@ int a53_transport_alias_invoke_worker_1423(
     request = calloc(1, REQ_SIZE);
     if (!request)
         return -1;
+    kstuff_exp("invoke request built req=0x%x plan=0x%x", REQ_SIZE, PLAN_SIZE);
     struct deci5s_cmd_hdr *hdr = (struct deci5s_cmd_hdr *)request;
     initialize_outer(hdr, REQ_SIZE, 1);
     hdr->header.packet_size = ALIAS_1423_RESP_OFF;
@@ -2929,6 +2978,7 @@ int a53_transport_alias_invoke_worker_1423(
     memcpy(plan + RESTORE_OFF, snapshot, snapshot_size);
     if (a53_transport_alias_send_1423(request, REQ_SIZE, 0, 0, 0) != 0)
         goto out;
+    kstuff_exp("invoke send completed");
     {
         uint8_t response[0x68];
         struct {
@@ -2941,6 +2991,7 @@ int a53_transport_alias_invoke_worker_1423(
                                              sizeof(response)) != 0)
             goto out;
         memcpy(&response_magic, response, sizeof(response_magic));
+        kstuff_exp("invoke response read magic=0x%x", response_magic);
         if (response_magic != DECI5S_MAGIC) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 worker response magic 0x%x\n",
                         response_magic);
@@ -2955,8 +3006,11 @@ int a53_transport_alias_invoke_worker_1423(
         out->verified = (reply.counters >> 16) & 0xffU;
         out->publications = (reply.counters >> 24) & 0xffU;
         result = 0;
+        kstuff_exp("invoke parsed result ok");
     }
 out:
+    if (result != 0)
+        kstuff_exp("invoke failed result=%d", result);
     free(request);
     return result;
 }

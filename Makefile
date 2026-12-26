@@ -171,7 +171,7 @@ $(FPKG_BUILD)/fpkg_alias_worker.bin: src/fpkg/fpkg_alias_worker.S src/fpkg/fpkg_
 	$(FPKG_A53_CC) --target=aarch64-none-elf -Isrc/fpkg -x assembler-with-cpp -c $< -o $(FPKG_BUILD)/fpkg_alias_worker.o
 	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_write_blob_start -Wl,-Ttext,0 -nostdlib -o $(FPKG_BUILD)/fpkg_alias_worker.elf $(FPKG_BUILD)/fpkg_alias_worker.o
 	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_alias_worker.elf $@
-	@test $$(wc -c < $@) -eq 952
+	@test $$(wc -c < $@) -eq 1024
 
 # ---------------------------------------------------------------------------
 # Pinned crypto submodules

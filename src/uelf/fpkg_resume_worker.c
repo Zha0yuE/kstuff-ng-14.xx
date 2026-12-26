@@ -8,10 +8,15 @@
 extern char sceSblServiceMailbox[];
 extern char syscall_after[];
 
-static uint64_t relocated_worker(const struct fpkg_firmware_profile *profile)
+static uint64_t relocated_ppfs_cleanup_kthread_resume(
+    const struct fpkg_firmware_profile *profile)
 {
+    /* 14.22 ppfs_cleanup_kthread_resume is 0x805816a0, immediately after the
+     * 1130-byte ppfs_update helper.  The 14.42 helper was probed at +0x450. */
+    if(profile->firmware != 0x1442U)
+        return 0;
     return (uint64_t)(uintptr_t)sceSblServiceMailbox
-         + (profile->worker - profile->mailbox);
+         + (UINT64_C(0xffffffff80581af0) - profile->mailbox);
 }
 
 /* The UELF runs at CPL3. Arrange for the intercepted getppid syscall to
@@ -70,9 +75,30 @@ int try_schedule_fpkg_resume_worker(uint64_t *regs, const uint64_t *args,
         error = copy_u64_to_kernel(regs[RDI] + td_retval, 0);
         if(!error)
         {
-            regs[RDI] = context;
-            regs[RIP] = relocated_worker(profile);
-            return 1;
+            /*
+             * Synthetic plaintext mounts never register their FD/FC handles
+             * with m2storage.  The native ppfs_update... helper passes those
+             * handles to mountkey_unregister_pair and does not return on
+             * 14.42.  There is no SBL key pair to tear down for this mount, so
+             * retire its deferred work directly.  The real ScePprPfsResumeWorker
+             * is still parked by suspkt.  Merely clearing its flag leaves it
+             * asleep on worker+0xe4 and later unmount hangs in ppfscleanup.
+             * Use PPR's native thread-resume cleanup entry instead.  First
+             * retire the pending request so the resumed kthread cannot enter
+             * the unsupported native key-unregister path.
+             */
+            const uint8_t no_pending = 0;
+            error = copy_to_kernel(context + profile->pending_offset,
+                                   &no_pending, sizeof(no_pending));
+            uint64_t resume_target = relocated_ppfs_cleanup_kthread_resume(profile);
+            if(!error && resume_target)
+            {
+                regs[RDI] = context;
+                regs[RIP] = resume_target;
+                return 1;
+            }
+            if(!error)
+                error = ENOSYS;
         }
     }
     regs[RAX] = error;

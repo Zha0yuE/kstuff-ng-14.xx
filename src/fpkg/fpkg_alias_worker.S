@@ -6,13 +6,18 @@
 /* The alias probe adds ~0x28 bytes of code before the embedded config;
  * move the worker config/tail past the grown code. */
 #undef FPKG_BOOTSTRAP_WORKER_CONFIG_OFF
-#define FPKG_BOOTSTRAP_WORKER_CONFIG_OFF 0x380
+#define FPKG_BOOTSTRAP_WORKER_CONFIG_OFF 0x3c8
 #undef FPKG_BOOTSTRAP_WORKER_SIZE
-#define FPKG_BOOTSTRAP_WORKER_SIZE 0x3B8
+#define FPKG_BOOTSTRAP_WORKER_SIZE 0x400
 
 .arch armv8-a
 .section .text, "ax"
 .balign 8
+/* Diagnostic breadcrumb in the shared DMA buffer at host offset 0x3068. */
+.macro WDIAG val
+    mov w11, #\val
+    bl .Lwdiag
+.endm
 .global fpkg_write_blob_start
 .global fpkg_msgbuf_blob_start
 fpkg_write_blob_start:
@@ -37,6 +42,8 @@ fpkg_msgbuf_blob_start:
     cmp w10, #0x28             /* ALIAS GATE: dispatch entry type low dword */
     b.ne .Lbad_request
     add x20, x9, #0x28
+    add x17, x20, #0x3000
+    WDIAG 0x11
     /* The DECI transport copies the request into its cacheable aperture.
      * Invalidate only the bounded payload, before the response builder runs. */
     adr x8, .Lworker_config
@@ -56,6 +63,7 @@ fpkg_msgbuf_blob_start:
     b.ne .Lbad_request
     cmp w11, #FPKG_BOOTSTRAP_COUNT
     b.ne .Lbad_request
+    WDIAG 0x12
     /* The race primitive rewrote the dispatch entry as
      * {type = s|s<<32, size = 0x02000000|cmd2_type, handler = X}.  Put the
      * real 0x28 size back in place (the restore snapshot contains the
@@ -70,6 +78,8 @@ fpkg_msgbuf_blob_start:
     adr x9, .Lworker_config
     ldr x9, [x9, #16]
     blr x9
+    add x17, x20, #0x3000
+    WDIAG 0x13
     cbnz w0, .Lresponse_failed
 #ifdef ALIAS_PROBE
     /* Validation build: prove control flow, builder and restore without
@@ -123,6 +133,7 @@ fpkg_msgbuf_blob_start:
     cmp w16, #FPKG_BOOTSTRAP_CAVES_END
     b.ne .Lpreflight_cave
 .Lpreflight_checked:
+    WDIAG 0x21
     mov w16, wzr
     mov w0, #1                 /* writing phase */
     add x12, x20, #FPKG_BOOTSTRAP_DECI_RECORDS_OFF
@@ -159,6 +170,7 @@ fpkg_msgbuf_blob_start:
     cmp w16, #FPKG_BOOTSTRAP_COUNT
     b.ne .Lpatch
     bl .Lsync
+    WDIAG 0x22
     b .Lfinish
 
 .Lbad_request:
@@ -179,6 +191,7 @@ fpkg_msgbuf_blob_start:
     mov w15, #4
 
 .Lfinish:
+    WDIAG 0x40
     mov w12, #2               /* No restore words: hook stays live. */
     adr x8, .Lworker_config
     ldr w6, [x8, #12]
@@ -220,6 +233,7 @@ fpkg_msgbuf_blob_start:
     mov w15, #5
 
 .Lreport:
+    WDIAG 0x50
     dsb ish
     ic ialluis
     dsb ish
@@ -246,6 +260,7 @@ fpkg_msgbuf_blob_start:
     add x9, x8, #39
     dc cvac, x9
     dsb sy
+    WDIAG 0x60
     cmp w15, #6
     b.eq .Lreturn_failed
     mov w0, wzr
@@ -265,6 +280,13 @@ fpkg_msgbuf_blob_start:
     isb
     add w19, w19, #1
     ret
+
+/* Shared breadcrumb writer: w11 = stage, x17 = request plan base + 0x3000. */
+.Lwdiag:
+    str w11, [x17]
+    dc cvac, x17
+    dsb sy
+    br x30
 
 /* Resolve a reviewed IO-regime VA and require a writable EL3 mapping. */
 .Lresolve_word:

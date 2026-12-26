@@ -25,6 +25,12 @@
 
 **ElKerninoStuff 0.1.4** is a community continuation and rebrand of **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)**, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. The project keeps the FPKG/FSELF kernel and shell patch architecture of its historical kstuff-ng creators and maintainers while continuing development in this branch.
 
+> [!IMPORTANT]
+> **This fork's `fix/fw1442-rest-mode-mounts1` branch contains field-tested changes specific to PS5 firmware 14.42.**
+> It is based on Pyro1992's `test/rest-mode-appswap-wait` branch (`rest-mode-test-2`) and fixes Rest Mode resume with a retained synthetic-plaintext FPKG mount (`mounts=1`), including stopping or switching the game and a second suspend/resume cycle.
+> The fork is experimental and firmware-specific. See [REST_MODE_14.42.md](REST_MODE_14.42.md) for the technical change, validation record, artifact SHA-256, and limitations.
+> The original project documentation and release links below are retained for attribution and general build instructions.
+
 ## What it does
 
 ElKerninoStuff provides kernel and shell patches for **fake packages (FPKGs)** and **fake-signed executables (FSELFs)** on the PlayStation 5. It includes package and executable handling, NPDRM license handling, PFS cryptography, and the system integration needed to keep these components working together.
